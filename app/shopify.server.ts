@@ -5,7 +5,6 @@ import {
   shopifyApp,
 } from "@shopify/shopify-app-remix/server";
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
-import { restResources } from "@shopify/shopify-api/rest/admin/2024-01";
 import prisma from "./db.server";
 
 const shopify = shopifyApp({
@@ -17,7 +16,6 @@ const shopify = shopifyApp({
   authPathPrefix: "/auth",
   sessionStorage: new PrismaSessionStorage(prisma),
   distribution: AppDistribution.AppStore,
-  restResources,
   // unstable_newEmbeddedAuthStrategy uses token exchange which requires
   // a publicly reachable server. Disabled for --use-localhost dev.
   // Re-enable when deploying to production on Fly.io.

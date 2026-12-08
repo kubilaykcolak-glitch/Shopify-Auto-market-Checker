@@ -10,14 +10,37 @@
  *
  * Rule evaluation order (most protective first):
  *   price_floor → price_drop → price_rise → notify
+ *
+ * Shopify API calls use GraphQL mutations via the Shopify App Remix SDK
+ * (productVariantsBulkUpdate, inventorySetQuantities / inventoryActivate)
+ * rather than raw REST calls.
  */
 
 import prisma from "../db.server";
+import { unauthenticated } from "../shopify.server";
 import { getTCGPlayerPrice } from "./tcgplayer.server";
 import { getEbayMarketPrice } from "./ebay.server";
 import { getPriceChartingPrice } from "./pricecharting.server";
 import { sendPriceAlert } from "./resend.server";
 import type { AutomationRule, TrackedProduct, StoreSettings } from "@prisma/client";
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+/** The graphql method from the Shopify admin API client. */
+type AdminGraphql = (
+  query: string,
+  options?: { variables?: Record<string, unknown> }
+) => Promise<Response>;
+
+// ── GID helpers ──────────────────────────────────────────────────────────────
+
+function toProductGid(id: string): string {
+  return id.startsWith("gid://") ? id : `gid://shopify/Product/${id}`;
+}
+
+function toVariantGid(id: string): string {
+  return id.startsWith("gid://") ? id : `gid://shopify/ProductVariant/${id}`;
+}
 
 // ── Price fetching ───────────────────────────────────────────────────────────
 
@@ -28,8 +51,6 @@ export async function fetchMarketPrice(product: TrackedProduct): Promise<number 
         return await getTCGPlayerPrice(product.externalId, product.cardCondition);
 
       case "ebay": {
-        // Use saved search query + category if available (set at link time)
-        // Fall back to externalName + default category for products linked before this feature
         const query = product.ebaySearchQuery ?? product.externalName;
         const categoryId = product.ebayCategoryId ?? (product.isSealed ? "183455" : "183454");
         return await getEbayMarketPrice(query, categoryId, 30);
@@ -47,37 +68,48 @@ export async function fetchMarketPrice(product: TrackedProduct): Promise<number 
   }
 }
 
-// ── Shopify REST API calls ───────────────────────────────────────────────────
+// ── Shopify GraphQL API calls ────────────────────────────────────────────────
 
 async function updateShopifyPrice(
-  shop: string,
-  accessToken: string,
+  graphql: AdminGraphql,
+  productId: string,
   variantId: string,
   newPrice: number
 ): Promise<boolean> {
-  // variantId may be a GID (gid://shopify/ProductVariant/123) or numeric string
-  const numericId = variantId.replace(/^gid:\/\/shopify\/ProductVariant\//, "");
+  const productGid = toProductGid(productId);
+  const variantGid = toVariantGid(variantId);
 
   try {
-    const response = await fetch(
-      `https://${shop}/admin/api/2024-01/variants/${numericId}.json`,
-      {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Shopify-Access-Token": accessToken,
-        },
-        body: JSON.stringify({
-          variant: { id: numericId, price: newPrice.toFixed(2) },
-        }),
-      }
+    const response = await graphql(
+      `mutation UpdateVariantPrice($productId: ID!, $variantId: ID!, $price: Money!) {
+        productVariantsBulkUpdate(
+          productId: $productId
+          variants: [{ id: $variantId, price: $price }]
+        ) {
+          productVariants { id price }
+          userErrors { field message }
+        }
+      }`,
+      { variables: { productId: productGid, variantId: variantGid, price: newPrice.toFixed(2) } }
     );
 
-    if (!response.ok) {
-      const body = await response.text();
-      console.error(`[PriceEngine] updateShopifyPrice failed (${response.status}): ${body}`);
+    const { data, errors } = await response.json() as {
+      data?: { productVariantsBulkUpdate?: { userErrors: { field: string; message: string }[] } };
+      errors?: { message: string }[];
+    };
+
+    if (errors?.length) {
+      console.error(`[PriceEngine] updateShopifyPrice GraphQL error: ${errors[0].message}`);
+      return false;
     }
-    return response.ok;
+
+    const userErrors = data?.productVariantsBulkUpdate?.userErrors ?? [];
+    if (userErrors.length) {
+      console.error(`[PriceEngine] updateShopifyPrice userError: ${userErrors[0].message}`);
+      return false;
+    }
+
+    return true;
   } catch (error) {
     console.error("[PriceEngine] updateShopifyPrice network error:", error);
     return false;
@@ -87,147 +119,140 @@ async function updateShopifyPrice(
 type InventoryResult = { ok: true } | { ok: false; error: string };
 
 async function setShopifyInventory(
-  shop: string,
-  accessToken: string,
+  graphql: AdminGraphql,
   variantId: string,
   quantity: number
 ): Promise<InventoryResult> {
-  const numericId = variantId.replace(/^gid:\/\/shopify\/ProductVariant\//, "");
-  const headers = { "X-Shopify-Access-Token": accessToken };
-
-  // Helper: extract a readable error from a Shopify error response body
-  function parseShopifyError(body: string, status: number): string {
-    try {
-      const parsed = JSON.parse(body);
-      const msgs: string[] =
-        parsed?.errors
-          ? (typeof parsed.errors === "string"
-              ? [parsed.errors]
-              : Object.values(parsed.errors as Record<string, string | string[]>).flat())
-          : [];
-      if (msgs.length > 0) return msgs.join("; ");
-    } catch {
-      // not JSON — use raw text
-    }
-    return body.trim() || `HTTP ${status}`;
-  }
+  const variantGid = toVariantGid(variantId);
 
   try {
-    // Step 1: get variant → inventory_item_id + tracking status
-    const variantResp = await fetch(
-      `https://${shop}/admin/api/2024-01/variants/${numericId}.json`,
-      { headers }
-    );
-    if (!variantResp.ok) {
-      const body = await variantResp.text();
-      const err = `Could not fetch variant from Shopify (${variantResp.status}): ${parseShopifyError(body, variantResp.status)}`;
-      console.error(`[PriceEngine] setShopifyInventory: ${err}`);
-      return { ok: false, error: err };
-    }
-    const { variant } = await variantResp.json();
-    const inventoryItemId: number | undefined = variant?.inventory_item_id;
-    if (!inventoryItemId) {
-      const err = `Variant ${numericId} has no inventory_item_id — this product type may not support inventory management (e.g. gift cards).`;
-      console.error(`[PriceEngine] setShopifyInventory: ${err}`);
-      return { ok: false, error: err };
-    }
-
-    // Step 2: enable Shopify inventory tracking if not already on
-    if (variant.inventory_management !== "shopify") {
-      console.log(`[PriceEngine] Variant ${numericId} inventory_management="${variant.inventory_management}" — attempting to enable Shopify tracking`);
-      const enableResp = await fetch(
-        `https://${shop}/admin/api/2024-01/variants/${numericId}.json`,
-        {
-          method: "PUT",
-          headers: { ...headers, "Content-Type": "application/json" },
-          body: JSON.stringify({ variant: { id: numericId, inventory_management: "shopify" } }),
+    // Step 1: Get inventoryItem ID, tracking status, and existing location
+    const variantResp = await graphql(
+      `query GetVariantInventory($id: ID!) {
+        productVariant(id: $id) {
+          inventoryItem {
+            id
+            tracked
+            inventoryLevels(first: 1) {
+              nodes {
+                location { id }
+              }
+            }
+          }
         }
-      );
-      if (!enableResp.ok) {
-        const body = await enableResp.text();
-        const err = `Cannot enable inventory tracking on this variant (${enableResp.status}): ${parseShopifyError(body, enableResp.status)}. This product type may not support inventory management.`;
-        console.error(`[PriceEngine] setShopifyInventory: ${err}`);
-        return { ok: false, error: err };
-      }
-      console.log(`[PriceEngine] Inventory tracking enabled for variant ${numericId}`);
-    }
-
-    // Step 3: find the location where this inventory item is already stocked
-    const levelsResp = await fetch(
-      `https://${shop}/admin/api/2024-01/inventory_levels.json?inventory_item_ids=${inventoryItemId}`,
-      { headers }
+      }`,
+      { variables: { id: variantGid } }
     );
-    let locationId: number | undefined;
-    if (levelsResp.ok) {
-      const levelsData = await levelsResp.json();
-      const levels: Array<{ location_id: number; available: number }> = levelsData.inventory_levels ?? [];
-      if (levels.length > 0) {
-        levels.sort((a, b) => (b.available ?? 0) - (a.available ?? 0));
-        locationId = levels[0].location_id;
-        console.log(`[PriceEngine] Using location ${locationId} (${levels.length} level(s) for item ${inventoryItemId})`);
-      }
+
+    const { data: variantData, errors: variantErrors } = await variantResp.json() as {
+      data?: {
+        productVariant?: {
+          inventoryItem?: {
+            id: string;
+            tracked: boolean;
+            inventoryLevels: { nodes: { location: { id: string } }[] };
+          };
+        };
+      };
+      errors?: { message: string }[];
+    };
+
+    if (variantErrors?.length) {
+      return { ok: false, error: `GraphQL error: ${variantErrors[0].message}` };
     }
 
-    // Step 4: no existing level — fall back to first location and connect
+    const inventoryItem = variantData?.productVariant?.inventoryItem;
+    if (!inventoryItem) {
+      return { ok: false, error: `Variant ${variantGid} not found or has no inventory item. Gift cards and certain digital products do not support inventory management.` };
+    }
+
+    if (!inventoryItem.tracked) {
+      return { ok: false, error: `Inventory tracking is not enabled for this variant. Enable "Track quantity" in Shopify admin → Products → [product] → Inventory.` };
+    }
+
+    const inventoryItemId = inventoryItem.id;
+    const existingLocationId = inventoryItem.inventoryLevels?.nodes?.[0]?.location?.id;
+
+    // Step 2a: Existing location → set quantity with inventorySetQuantities
+    if (existingLocationId) {
+      const setResp = await graphql(
+        `mutation SetInventoryQuantity($inventoryItemId: ID!, $locationId: ID!, $quantity: Int!) {
+          inventorySetQuantities(input: {
+            name: "available"
+            reason: "correction"
+            ignoreCompareQuantity: true
+            quantities: [{ inventoryItemId: $inventoryItemId, locationId: $locationId, quantity: $quantity }]
+          }) {
+            userErrors { message }
+          }
+        }`,
+        { variables: { inventoryItemId, locationId: existingLocationId, quantity } }
+      );
+
+      const { data: setData, errors: setErrors } = await setResp.json() as {
+        data?: { inventorySetQuantities?: { userErrors: { message: string }[] } };
+        errors?: { message: string }[];
+      };
+
+      if (setErrors?.length) {
+        return { ok: false, error: `GraphQL error setting inventory: ${setErrors[0].message}` };
+      }
+
+      const userErrors = setData?.inventorySetQuantities?.userErrors ?? [];
+      if (userErrors.length) {
+        return { ok: false, error: `Shopify rejected the inventory update: ${userErrors[0].message}` };
+      }
+
+      console.log(`[PriceEngine] ✓ Inventory set to ${quantity} for variant ${variantGid} at location ${existingLocationId}`);
+      return { ok: true };
+    }
+
+    // Step 2b: No existing level → find first location and activate inventory there
+    const locResp = await graphql(`{ locations(first: 1) { nodes { id } } }`);
+    const { data: locData, errors: locErrors } = await locResp.json() as {
+      data?: { locations?: { nodes: { id: string }[] } };
+      errors?: { message: string }[];
+    };
+
+    if (locErrors?.length) {
+      return { ok: false, error: `Could not fetch store locations: ${locErrors[0].message}` };
+    }
+
+    const locationId = locData?.locations?.nodes?.[0]?.id;
     if (!locationId) {
-      const locResp = await fetch(`https://${shop}/admin/api/2024-01/locations.json`, { headers });
-      if (!locResp.ok) {
-        const body = await locResp.text();
-        const err = `Could not fetch store locations (${locResp.status}): ${parseShopifyError(body, locResp.status)}`;
-        console.error(`[PriceEngine] setShopifyInventory: ${err}`);
-        return { ok: false, error: err };
-      }
-      const { locations } = await locResp.json();
-      locationId = locations?.[0]?.id;
-      if (!locationId) {
-        const err = "No locations found for this store — inventory cannot be managed.";
-        console.error(`[PriceEngine] setShopifyInventory: ${err}`);
-        return { ok: false, error: err };
-      }
-
-      const connectResp = await fetch(
-        `https://${shop}/admin/api/2024-01/inventory_levels/connect.json`,
-        {
-          method: "POST",
-          headers: { ...headers, "Content-Type": "application/json" },
-          body: JSON.stringify({ location_id: locationId, inventory_item_id: inventoryItemId }),
-        }
-      );
-      if (!connectResp.ok) {
-        const body = await connectResp.text();
-        if (!body.toLowerCase().includes("already")) {
-          const err = `Could not connect inventory item to location (${connectResp.status}): ${parseShopifyError(body, connectResp.status)}`;
-          console.error(`[PriceEngine] setShopifyInventory: ${err}`);
-          return { ok: false, error: err };
-        }
-      } else {
-        console.log(`[PriceEngine] Connected item ${inventoryItemId} to location ${locationId}`);
-      }
+      return { ok: false, error: "No locations found for this store — inventory cannot be managed." };
     }
 
-    // Step 5: set the inventory level
-    const setResp = await fetch(
-      `https://${shop}/admin/api/2024-01/inventory_levels/set.json`,
-      {
-        method: "POST",
-        headers: { ...headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ location_id: locationId, inventory_item_id: inventoryItemId, available: quantity }),
-      }
+    const activateResp = await graphql(
+      `mutation ActivateInventory($inventoryItemId: ID!, $locationId: ID!, $available: Int!) {
+        inventoryActivate(inventoryItemId: $inventoryItemId, locationId: $locationId, available: $available) {
+          userErrors { message }
+        }
+      }`,
+      { variables: { inventoryItemId, locationId, available: quantity } }
     );
 
-    if (!setResp.ok) {
-      const body = await setResp.text();
-      const err = `Shopify rejected the inventory update (${setResp.status}): ${parseShopifyError(body, setResp.status)}`;
-      console.error(`[PriceEngine] setShopifyInventory: ${err}`);
-      return { ok: false, error: err };
+    const { data: activateData, errors: activateErrors } = await activateResp.json() as {
+      data?: { inventoryActivate?: { userErrors: { message: string }[] } };
+      errors?: { message: string }[];
+    };
+
+    if (activateErrors?.length) {
+      return { ok: false, error: `GraphQL error activating inventory: ${activateErrors[0].message}` };
     }
 
-    console.log(`[PriceEngine] ✓ Inventory set to ${quantity} for variant ${numericId} at location ${locationId}`);
+    const activateUserErrors = activateData?.inventoryActivate?.userErrors ?? [];
+    if (activateUserErrors.length) {
+      return { ok: false, error: `Could not activate inventory at location: ${activateUserErrors[0].message}` };
+    }
+
+    console.log(`[PriceEngine] ✓ Inventory activated to ${quantity} for variant ${variantGid} at location ${locationId}`);
     return { ok: true };
   } catch (error) {
-    const err = `Network error while updating Shopify inventory: ${error instanceof Error ? error.message : String(error)}`;
-    console.error(`[PriceEngine] setShopifyInventory: ${err}`);
-    return { ok: false, error: err };
+    return {
+      ok: false,
+      error: `Network error while updating Shopify inventory: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
@@ -244,7 +269,6 @@ async function sendAlerts(
   previousPrice: number,
   changePercent: number
 ): Promise<void> {
-  // Slack webhook
   if (settings.slackWebhookUrl) {
     const sign = changePercent >= 0 ? "+" : "";
     try {
@@ -266,7 +290,6 @@ async function sendAlerts(
     }
   }
 
-  // Discord webhook
   if (settings.discordWebhookUrl) {
     const sign = changePercent >= 0 ? "+" : "";
     try {
@@ -288,7 +311,6 @@ async function sendAlerts(
     }
   }
 
-  // Email via Resend
   if (settings.emailAlerts && settings.alertEmail) {
     await sendPriceAlert({
       to: settings.alertEmail,
@@ -307,7 +329,6 @@ async function sendAlerts(
 interface RuleResult {
   actionTaken: string;
   actionDetail: string;
-  /** The price actually written to Shopify (if different from market price) */
   appliedShopifyPrice?: number;
 }
 
@@ -316,8 +337,7 @@ async function evaluateRules(
   newPrice: number,
   previousPrice: number,
   rules: AutomationRule[],
-  shop: string,
-  accessToken: string,
+  graphql: AdminGraphql,
   settings: AlertSettings
 ): Promise<RuleResult> {
   if (previousPrice <= 0) {
@@ -332,10 +352,12 @@ async function evaluateRules(
   );
 
   if (enabledRules.length === 0) {
-    return { actionTaken: "nothing", actionDetail: `Market price is £${newPrice.toFixed(2)} (${changePercent >= 0 ? "+" : ""}${changePercent.toFixed(1)}% vs your store price of £${previousPrice.toFixed(2)}). No automation rules are configured, so no action was taken.` };
+    return {
+      actionTaken: "nothing",
+      actionDetail: `Market price is £${newPrice.toFixed(2)} (${changePercent >= 0 ? "+" : ""}${changePercent.toFixed(1)}% vs your store price of £${previousPrice.toFixed(2)}). No automation rules are configured, so no action was taken.`,
+    };
   }
 
-  // Rule priority order: floor → drop → rise → notify
   const ruleOrder = ["price_floor", "price_drop", "price_rise", "notify"];
   const sorted = [...enabledRules].sort(
     (a, b) => ruleOrder.indexOf(a.ruleType) - ruleOrder.indexOf(b.ruleType)
@@ -349,9 +371,7 @@ async function evaluateRules(
     // ── Floor check ──────────────────────────────────────────────────────────
     if (rule.ruleType === "price_floor") {
       if (!product.costPrice) {
-        console.warn(
-          `[PriceEngine] Floor rule "${rule.name}" skipped for product ${product.id}: costPrice not set`
-        );
+        console.warn(`[PriceEngine] Floor rule "${rule.name}" skipped for product ${product.id}: costPrice not set`);
         continue;
       }
       const marginPct = rule.actionValue ?? 10;
@@ -359,7 +379,7 @@ async function evaluateRules(
 
       if (newPrice < floorPrice) {
         if (rule.action === "disable_product") {
-          const invResult = await setShopifyInventory(shop, accessToken, product.shopifyVariantId, 0);
+          const invResult = await setShopifyInventory(graphql, product.shopifyVariantId, 0);
           if (invResult.ok) {
             await prisma.trackedProduct.update({
               where: { id: product.id },
@@ -373,11 +393,10 @@ async function evaluateRules(
             actionDetail = `Rule "${rule.name}" triggered (floor breach): ${invResult.error}`;
           }
         } else {
-          const applied = await updateShopifyPrice(shop, accessToken, product.shopifyVariantId, floorPrice);
+          const applied = await updateShopifyPrice(graphql, product.shopifyProductId, product.shopifyVariantId, floorPrice);
           if (applied) {
             const detail = `Floor price protection triggered by rule "${rule.name}". Market price £${newPrice.toFixed(2)} fell below the minimum of £${floorPrice.toFixed(2)} (cost £${product.costPrice.toFixed(2)} + ${marginPct}% margin). Shopify price set to £${floorPrice.toFixed(2)} to protect your margin.`;
             await sendAlerts(settings, product.shopifyProductTitle, "floor_applied", detail, floorPrice, previousPrice, changePercent);
-            // Don't return — allow subsequent rules (e.g. price_drop/disable) to also evaluate
             actionTaken = "floor_applied";
             actionDetail = detail;
             appliedShopifyPrice = floorPrice;
@@ -394,7 +413,7 @@ async function evaluateRules(
     if (rule.ruleType === "price_drop" && changePercent <= -(rule.thresholdPct ?? 0)) {
       console.log(`[PriceEngine] Price drop rule "${rule.name}" matched (${changePercent.toFixed(2)}% <= -${rule.thresholdPct}%) — action: ${rule.action}`);
       if (rule.action === "disable_product") {
-        const invResult = await setShopifyInventory(shop, accessToken, product.shopifyVariantId, 0);
+        const invResult = await setShopifyInventory(graphql, product.shopifyVariantId, 0);
         if (invResult.ok) {
           await prisma.trackedProduct.update({
             where: { id: product.id },
@@ -409,7 +428,7 @@ async function evaluateRules(
           actionDetail = `Rule "${rule.name}" triggered: price dropped ${Math.abs(changePercent).toFixed(1)}% (from £${previousPrice.toFixed(2)} to £${newPrice.toFixed(2)}), exceeding your ${rule.thresholdPct}% threshold — but the inventory update failed. Reason: ${invResult.error}`;
         }
       } else if (rule.action === "update_price") {
-        const updated = await updateShopifyPrice(shop, accessToken, product.shopifyVariantId, newPrice);
+        const updated = await updateShopifyPrice(graphql, product.shopifyProductId, product.shopifyVariantId, newPrice);
         if (updated) {
           actionTaken = "price_updated";
           actionDetail = `Shopify price lowered to £${newPrice.toFixed(2)} to match the market. Price dropped ${Math.abs(changePercent).toFixed(1)}% from £${previousPrice.toFixed(2)}, triggered by rule "${rule.name}" (threshold: ${rule.thresholdPct}%).`;
@@ -419,7 +438,6 @@ async function evaluateRules(
           actionDetail = `Rule "${rule.name}" triggered: price dropped ${Math.abs(changePercent).toFixed(1)}% (from £${previousPrice.toFixed(2)} to £${newPrice.toFixed(2)}), but the Shopify price update failed. Check your Shopify access token has write_products permission.`;
         }
       } else if (rule.action === "notify_only") {
-        // Alert only — no price change, no inventory change
         const detail = `Alert sent: market price dropped ${Math.abs(changePercent).toFixed(1)}% (from £${previousPrice.toFixed(2)} to £${newPrice.toFixed(2)}), exceeding your ${rule.thresholdPct}% drop threshold for rule "${rule.name}". No price changes were made.`;
         await sendAlerts(settings, product.shopifyProductTitle, "notified", detail, newPrice, previousPrice, changePercent);
         if (actionTaken === "nothing") {
@@ -434,10 +452,10 @@ async function evaluateRules(
     if (rule.ruleType === "price_rise" && changePercent >= (rule.thresholdPct ?? 0)) {
       console.log(`[PriceEngine] Price rise rule "${rule.name}" matched (${changePercent.toFixed(2)}% >= ${rule.thresholdPct}%) — action: ${rule.action}`);
       if (rule.action === "update_price") {
-        const updated = await updateShopifyPrice(shop, accessToken, product.shopifyVariantId, newPrice);
+        const updated = await updateShopifyPrice(graphql, product.shopifyProductId, product.shopifyVariantId, newPrice);
         if (updated) {
           if (product.disabledByRule) {
-            const invResult = await setShopifyInventory(shop, accessToken, product.shopifyVariantId, 1);
+            const invResult = await setShopifyInventory(graphql, product.shopifyVariantId, 1);
             if (invResult.ok) {
               await prisma.trackedProduct.update({
                 where: { id: product.id },
@@ -460,7 +478,6 @@ async function evaluateRules(
           actionDetail = `Rule "${rule.name}" triggered: price rose ${changePercent.toFixed(1)}% (from £${previousPrice.toFixed(2)} to £${newPrice.toFixed(2)}), but the Shopify price update failed. Check your Shopify access token has write_products permission.`;
         }
       } else if (rule.action === "notify_only") {
-        // Alert only — no price change
         const detail = `Alert sent: market price rose ${changePercent.toFixed(1)}% (from £${previousPrice.toFixed(2)} to £${newPrice.toFixed(2)}), exceeding your ${rule.thresholdPct}% rise threshold for rule "${rule.name}". No price changes were made.`;
         await sendAlerts(settings, product.shopifyProductTitle, "notified", detail, newPrice, previousPrice, changePercent);
         if (actionTaken === "nothing") {
@@ -491,7 +508,7 @@ export async function checkAndSyncProduct(
   product: TrackedProduct,
   rules: AutomationRule[],
   shop: string,
-  accessToken: string,
+  graphql: AdminGraphql,
   settings: AlertSettings
 ): Promise<void> {
   const newPrice = await fetchMarketPrice(product);
@@ -501,14 +518,10 @@ export async function checkAndSyncProduct(
     return;
   }
 
-  // For the activity log: how has the raw market price moved since last fetch?
   const lastMarketPrice = product.lastKnownPrice ?? product.baselinePrice ?? 0;
-  const marketChangePercent =
-    lastMarketPrice > 0 ? ((newPrice - lastMarketPrice) / lastMarketPrice) * 100 : 0;
 
-  // For rule evaluation: compare market price against what the store is actually selling for.
-  // This ensures rules always fire when there's a gap between market and store price —
-  // even if lastKnownPrice has already caught up (e.g. rule added after first sync).
+  // Compare against the actual Shopify store price so rules always fire when
+  // there is a gap between market and store price, even after the first sync.
   const ruleBasePrice =
     product.shopifyCurrentPrice > 0 ? product.shopifyCurrentPrice : lastMarketPrice;
 
@@ -517,15 +530,10 @@ export async function checkAndSyncProduct(
     newPrice,
     ruleBasePrice,
     rules,
-    shop,
-    accessToken,
+    graphql,
     settings
   );
 
-  // Persist updated market price and timestamp.
-  // Mirror the Shopify price in shopifyCurrentPrice whenever we write a new price
-  // to Shopify, so the next sync compares against the actual current store price
-  // rather than a stale value that would re-trigger the same rule.
   const newShopifyPrice =
     actionTaken === "price_updated"
       ? newPrice
@@ -542,7 +550,6 @@ export async function checkAndSyncProduct(
     },
   });
 
-  // Log every check — use market movement for the displayed change %
   await prisma.priceLog.create({
     data: {
       storeId: product.storeId,
@@ -550,17 +557,14 @@ export async function checkAndSyncProduct(
       priceSource: product.priceSource,
       fetchedPrice: newPrice,
       previousPrice: ruleBasePrice > 0 ? ruleBasePrice : null,
-      changePercent: ruleBasePrice > 0
-        ? ((newPrice - ruleBasePrice) / ruleBasePrice) * 100
-        : null,
+      changePercent:
+        ruleBasePrice > 0 ? ((newPrice - ruleBasePrice) / ruleBasePrice) * 100 : null,
       actionTaken,
       actionDetail,
     },
   });
 
-  const ruleChangePct = ruleBasePrice > 0
-    ? ((newPrice - ruleBasePrice) / ruleBasePrice) * 100
-    : 0;
+  const ruleChangePct = ruleBasePrice > 0 ? ((newPrice - ruleBasePrice) / ruleBasePrice) * 100 : 0;
   const sign = ruleChangePct >= 0 ? "+" : "";
   console.log(
     `[PriceEngine] ${product.shopifyProductTitle}: store £${ruleBasePrice.toFixed(2)} / market £${newPrice.toFixed(2)} (${sign}${ruleChangePct.toFixed(1)}%) → ${actionTaken}`
@@ -569,7 +573,6 @@ export async function checkAndSyncProduct(
 
 // ── Store-level sync ─────────────────────────────────────────────────────────
 
-/** Tracks which stores currently have a sync in progress (server-process scoped). */
 const activeSyncs = new Set<string>();
 
 export async function runSyncForStore(storeId: string): Promise<void> {
@@ -578,7 +581,6 @@ export async function runSyncForStore(storeId: string): Promise<void> {
     return;
   }
   activeSyncs.add(storeId);
-
   try {
     return await _runSyncForStore(storeId);
   } finally {
@@ -601,28 +603,15 @@ async function _runSyncForStore(storeId: string): Promise<void> {
     return;
   }
 
-  // Prefer the offline session token (always kept current by the Shopify SDK)
-  // over store.accessToken, which is only refreshed when the merchant visits
-  // the dashboard. Using a stale store.accessToken is the most common cause of
-  // rule_failed entries immediately after linking a product from another page.
-  const offlineSession = await prisma.session.findFirst({
-    where: { shop: store.shop, isOnline: false },
-    orderBy: { id: "desc" },
-  });
-  const accessToken = offlineSession?.accessToken ?? store.accessToken;
-
-  if (!accessToken) {
-    console.error(`[PriceEngine] No access token available for ${store.shop} — sync aborted`);
+  // Build the Shopify Admin GraphQL client using the stored offline session.
+  // unauthenticated.admin() uses the Session table — no OAuth round-trip needed.
+  let graphql: AdminGraphql;
+  try {
+    const { admin } = await unauthenticated.admin(store.shop);
+    graphql = admin.graphql;
+  } catch (error) {
+    console.error(`[PriceEngine] No valid offline session for ${store.shop} — sync aborted:`, error);
     return;
-  }
-
-  // Keep Store.accessToken in sync so it's fresh for the next run too
-  if (offlineSession?.accessToken && offlineSession.accessToken !== store.accessToken) {
-    await prisma.store.update({
-      where: { id: storeId },
-      data: { accessToken: offlineSession.accessToken },
-    });
-    console.log(`[PriceEngine] Updated stored access token for ${store.shop} from offline session`);
   }
 
   const settings: AlertSettings = store.settings ?? {
@@ -636,13 +625,11 @@ async function _runSyncForStore(storeId: string): Promise<void> {
     `[PriceEngine] Starting sync for ${store.shop} — ${store.products.length} active products`
   );
 
-  // Process sequentially — be polite to rate limits
   for (const product of store.products) {
-    await checkAndSyncProduct(product, store.rules, store.shop, accessToken, settings);
-    await new Promise((r) => setTimeout(r, 500)); // 500ms between API calls
+    await checkAndSyncProduct(product, store.rules, store.shop, graphql, settings);
+    await new Promise((r) => setTimeout(r, 500));
   }
 
-  // Stamp the completed sync time so the cron can respect pollIntervalMinutes
   await prisma.store.update({
     where: { id: storeId },
     data: { lastSyncAt: new Date() },

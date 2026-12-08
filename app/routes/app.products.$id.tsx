@@ -58,7 +58,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 // ── Action ────────────────────────────────────────────────────────────────────
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { session } = await authenticate.admin(request);
+  const { admin, session } = await authenticate.admin(request);
   const formData = await request.formData();
   const intent = formData.get("intent") as string;
 
@@ -85,7 +85,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       discordWebhookUrl: null,
     };
 
-    await checkAndSyncProduct(syncProduct, fullStore.rules, fullStore.shop, fullStore.accessToken, settings);
+    await checkAndSyncProduct(syncProduct, fullStore.rules, fullStore.shop, admin.graphql, settings);
     return json({ success: true, intent: "sync_product" });
   }
 
